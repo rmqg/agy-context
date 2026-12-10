@@ -742,14 +742,60 @@ def patch_gate3c_output_reserve(data, funcs, text_va, text_off, arch, target_lim
         if not matched:
             raise PatchError(f"{FUNC_CHECKPOINT}: arm64 output-reserve site not found")
 
-    # Part 2: utils.ClampCheckpointConfigForModelInfo SAME_MODEL secondary clamp
+    # Part 2: utils.ClampCheckpointConfigForModelInfo primary (planner maxOutput)
+    #         and secondary (SAME_MODEL) clamps
     if FUNC_CLAMP_CHECKPOINT in funcs:
         entryoff, size = funcs[FUNC_CLAMP_CHECKPOINT]
         size = size or 0x200
         fn_off = text_off + entryoff
         fn_va = text_va + entryoff
         body = bytes(data[fn_off:fn_off + size])
-        matched = False
+
+        # Part 2A: primary clamp against modelInfo.MaxContext - plannerConfig.MaxOutput
+        matched_a = False
+        for rel in range(0, len(body) - 28, 4):
+            w0, w1, w2, w3, w4, w5, w6 = struct.unpack_from("<IIIIIII", body, rel)
+            if (w0 & 0xFFE0FC00) != 0xCB000000:
+                continue
+            r6 = w0 & 0x1F
+            r5 = (w0 >> 5) & 0x1F
+            r4 = (w0 >> 16) & 0x1F
+            if (w1 & 0xFFC00000) != 0xB9400000 or ((w1 >> 10) & 0xFFF) != 3:
+                continue
+            r2 = (w1 >> 5) & 0x1F
+            r7 = w1 & 0x1F
+            if w2 != (0x6B00001F | (r5 << 16) | (r4 << 5)):
+                continue
+            if w3 != (0x9A803000 | (r5 << 16) | (r6 << 5) | r4):
+                continue
+            if w4 != (0x6B00001F | (r7 << 16) | (r4 << 5)):
+                continue
+            if w5 != 0x54000042:  # b.hs +8
+                continue
+            orig_w6 = 0xB9000C00 | (r2 << 5) | r4  # str wR4, [xR2, #0xc]
+            patched_w6 = 0xD503201F                # nop
+            if w6 not in (orig_w6, patched_w6):
+                continue
+            matched_a = True
+            site = fn_off + rel + 24
+            if enable:
+                if w6 == patched_w6:
+                    notes.append("primary-clamp already relaxed")
+                else:
+                    data[site:site + 4] = struct.pack("<I", patched_w6)
+                    changes.append(f"primary-clamp nop @ {fn_va + rel + 24:#x}")
+            else:
+                if w6 == orig_w6:
+                    notes.append("primary-clamp stock")
+                else:
+                    data[site:site + 4] = struct.pack("<I", orig_w6)
+                    changes.append(f"primary-clamp restored @ {fn_va + rel + 24:#x}")
+            break
+        if not matched_a:
+            raise PatchError(f"{FUNC_CLAMP_CHECKPOINT}: arm64 primary clamp site not found")
+
+        # Part 2B: secondary clamp against summaryModel.MaxContext - summaryModel.MaxOutput
+        matched_b = False
         for rel in range(0, len(body) - 20, 4):
             w0, w1, w2, w3, w4 = struct.unpack_from("<IIIII", body, rel)
             if (w0 & 0xFFC00000) != 0xB9400000 or ((w0 >> 10) & 0xFFF) != 3:
@@ -769,22 +815,22 @@ def patch_gate3c_output_reserve(data, funcs, text_va, text_off, arch, target_lim
             patched_w4 = 0xD503201F                # nop
             if w4 not in (orig_w4, patched_w4):
                 continue
-            matched = True
+            matched_b = True
             site = fn_off + rel + 16
             if enable:
                 if w4 == patched_w4:
-                    notes.append("clamp already relaxed")
+                    notes.append("same-model clamp already relaxed")
                 else:
                     data[site:site + 4] = struct.pack("<I", patched_w4)
-                    changes.append(f"clamp nop @ {fn_va + rel + 16:#x}")
+                    changes.append(f"same-model clamp nop @ {fn_va + rel + 16:#x}")
             else:
                 if w4 == orig_w4:
-                    notes.append("clamp stock")
+                    notes.append("same-model clamp stock")
                 else:
                     data[site:site + 4] = struct.pack("<I", orig_w4)
-                    changes.append(f"clamp restored @ {fn_va + rel + 16:#x}")
+                    changes.append(f"same-model clamp restored @ {fn_va + rel + 16:#x}")
             break
-        if not matched:
+        if not matched_b:
             raise PatchError(f"{FUNC_CLAMP_CHECKPOINT}: arm64 SAME_MODEL clamp site not found")
     else:
         notes.append("clamp symbol absent")
@@ -795,7 +841,7 @@ def patch_gate3c_output_reserve(data, funcs, text_va, text_off, arch, target_lim
 
 
 # --------------------------------------------------------------------------
-# Gate 3D: Relax SAME_MODEL upper-bound check in
+# Gate 3D: Relax primary & SAME_MODEL upper-bound checks in
 #          utils.ValidateCheckpointConfigForModelInfo
 # --------------------------------------------------------------------------
 
@@ -804,7 +850,7 @@ def patch_gate3d_validate_same_model(data, funcs, text_va, text_off, arch, targe
     enable = (target == 0 or target > HIGH_OUTPUT_RESERVE_THRESHOLD)
 
     if arch != "arm64":
-        return False, f"[Gate 3D] SAME_MODEL validator skipped on {arch}"
+        return False, f"[Gate 3D] validator patch skipped on {arch}"
     if FUNC_VALIDATE_CHECKPOINT not in funcs:
         return False, f"[Gate 3D] {FUNC_VALIDATE_CHECKPOINT}: symbol absent, skipped"
 
@@ -814,8 +860,71 @@ def patch_gate3d_validate_same_model(data, funcs, text_va, text_off, arch, targe
     fn_va = text_va + entryoff
     body = bytes(data[fn_off:fn_off + size])
 
+    changes = []
+    notes = []
+
+    def _toggle_ble(site_rel, label):
+        w = struct.unpack_from("<I", body, site_rel)[0]
+        is_ble = (w & 0xFF00001F) == 0x5400000D
+        is_b = (w & 0xFC000000) == 0x14000000
+        if not (is_ble or is_b):
+            return False
+        if is_ble:
+            imm = (w >> 5) & 0x7FFFF
+            orig_w = w
+            patched_w = 0x14000000 | imm
+        else:
+            imm = w & 0x3FFFFFF
+            if imm > 0x7FFFF:
+                return False
+            orig_w = 0x5400000D | (imm << 5)
+            patched_w = w
+        site = fn_off + site_rel
+        if enable:
+            if is_b:
+                notes.append(f"{label} already relaxed")
+            else:
+                data[site:site + 4] = struct.pack("<I", patched_w)
+                changes.append(f"{label} @ {fn_va + site_rel:#x}")
+        else:
+            if is_ble:
+                notes.append(f"{label} stock")
+            else:
+                data[site:site + 4] = struct.pack("<I", orig_w)
+                changes.append(f"{label} restored @ {fn_va + site_rel:#x}")
+        return True
+
+    # Part A: primary check (cp.MaxTokenLimit <= modelInfo.MaxContext - plannerConfig.MaxOutput)
+    matched_a = False
     for rel in range(0, len(body) - 32, 4):
-        w0, w1, w2, w3, w4, w5, w6, w7 = struct.unpack_from("<IIIIIIII", body, rel)
+        w0, w1, w2, w3, w4, w5, w6, _ = struct.unpack_from("<IIIIIIII", body, rel)
+        if (w0 & 0xFFC00000) != 0xB9800000 or ((w0 >> 10) & 0xFFF) != 5:
+            continue
+        r5 = w0 & 0x1F
+        if w1 != (0x7100001F | (r5 << 5)):
+            continue
+        if (w2 & 0xFF00001F) != 0x5400000D:
+            continue
+        if (w3 & 0xFFC00000) != 0xB9400000 or ((w3 >> 10) & 0xFFF) != 3:
+            continue
+        r6 = w3 & 0x1F
+        if (w4 & 0xFFE0FFE0) != 0x2A0003E0:
+            continue
+        r7 = w4 & 0x1F
+        if w5 != (0xCB000000 | (r7 << 16) | (r5 << 5) | r5):
+            continue
+        if w6 != (0xEB00001F | (r5 << 16) | (r6 << 5)):
+            continue
+        if _toggle_ble(rel + 28, "primary-check"):
+            matched_a = True
+            break
+    if not matched_a:
+        raise PatchError(f"{FUNC_VALIDATE_CHECKPOINT}: arm64 primary validation site not found")
+
+    # Part B: SAME_MODEL check (cp.MaxTokenLimit <= summaryModel.MaxContext - summaryModel.MaxOutput)
+    matched_b = False
+    for rel in range(0, len(body) - 32, 4):
+        w0, w1, w2, w3, w4, w5, w6, _ = struct.unpack_from("<IIIIIIII", body, rel)
         if (w0 & 0xFFC00000) != 0xB9400000 or ((w0 >> 10) & 0xFFF) != 3:
             continue
         r5 = w0 & 0x1F
@@ -835,36 +944,15 @@ def patch_gate3d_validate_same_model(data, funcs, text_va, text_off, arch, targe
             continue
         if w6 != (0xEB00001F | (r3 << 16) | (r5 << 5)):
             continue
+        if _toggle_ble(rel + 28, "same-model-check"):
+            matched_b = True
+            break
+    if not matched_b:
+        raise PatchError(f"{FUNC_VALIDATE_CHECKPOINT}: arm64 SAME_MODEL validation site not found")
 
-        is_ble = (w7 & 0xFF00001F) == 0x5400000D
-        is_b = (w7 & 0xFC000000) == 0x14000000
-        if not (is_ble or is_b):
-            continue
-
-        if is_ble:
-            imm = (w7 >> 5) & 0x7FFFF
-            orig_w7 = w7
-            patched_w7 = 0x14000000 | imm
-        else:
-            imm = w7 & 0x3FFFFFF
-            if imm > 0x7FFFF:
-                continue
-            orig_w7 = 0x5400000D | (imm << 5)
-            patched_w7 = w7
-
-        site = fn_off + rel + 28
-        if enable:
-            if is_b:
-                return False, f"[Gate 3D] {FUNC_VALIDATE_CHECKPOINT}: already relaxed"
-            data[site:site + 4] = struct.pack("<I", patched_w7)
-            return True, f"[Gate 3D] {FUNC_VALIDATE_CHECKPOINT}: relaxed SAME_MODEL check @ {fn_va + rel + 28:#x}"
-        else:
-            if is_ble:
-                return False, f"[Gate 3D] {FUNC_VALIDATE_CHECKPOINT}: stock"
-            data[site:site + 4] = struct.pack("<I", orig_w7)
-            return True, f"[Gate 3D] {FUNC_VALIDATE_CHECKPOINT}: restored SAME_MODEL check @ {fn_va + rel + 28:#x}"
-
-    raise PatchError(f"{FUNC_VALIDATE_CHECKPOINT}: arm64 SAME_MODEL validation site not found")
+    if changes:
+        return True, f"[Gate 3D] {FUNC_VALIDATE_CHECKPOINT}: {', '.join(changes)}"
+    return False, f"[Gate 3D] {FUNC_VALIDATE_CHECKPOINT}: {', '.join(notes) or 'unchanged'}"
 
 
 # --------------------------------------------------------------------------
