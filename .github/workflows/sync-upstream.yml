@@ -1,0 +1,62 @@
+name: Sync Upstream (q1uuuu/agy-context)
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync-upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Fetch upstream and check for updates
+        id: check
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/q1uuuu/agy-context.git
+          git fetch upstream master --tags
+          BEHIND=$(git rev-list --count HEAD..upstream/master)
+          echo "behind=${BEHIND}" >> "$GITHUB_OUTPUT"
+          echo "Upstream commits ahead of fork: ${BEHIND}"
+
+      - name: Merge upstream into master or open conflict PR
+        if: steps.check.outputs.behind != '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          UP_SHA=$(git rev-parse --short upstream/master)
+          if git merge --no-edit upstream/master; then
+            node scripts/build-mcp-app.mjs
+            if ! git diff --quiet mcp-app/dashboard.html; then
+              git add mcp-app/dashboard.html
+              git commit --amend --no-edit
+            fi
+            git push origin master
+            echo "Cleanly merged upstream/master (${UP_SHA}) into master."
+          else
+            git merge --abort || true
+            BRANCH="sync/upstream-${UP_SHA}"
+            git checkout -B "${BRANCH}" upstream/master
+            git push -f origin "${BRANCH}"
+            gh pr create \
+              --base master \
+              --head "${BRANCH}" \
+              --title "Sync upstream q1uuuu/agy-context (${UP_SHA})" \
+              --body "Automatic merge with \`q1uuuu/agy-context@master\` encountered conflicts. Resolve manually against this branch and rebuild \`mcp-app/dashboard.html\`." || true
+          fi

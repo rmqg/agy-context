@@ -61,9 +61,16 @@ FUNC_OFFERS = "model.SelectorModel.offersContextWindow"
 FUNC_STORE_CW = "store.(*Store).ContextWindow"
 FUNC_STORE_CHOICE = "store.(*Store).ContextWindowChoice"
 FUNC_CHECKPOINT = "utils.GetCheckpointConfig"
+FUNC_CLAMP_CHECKPOINT = "utils.ClampCheckpointConfigForModelInfo"
+FUNC_VALIDATE_CHECKPOINT = "utils.ValidateCheckpointConfigForModelInfo"
 FUNC_EXP_CHECKPOINT = "config.applyFeatureProviderCheckpointOverrideConfig"
 FUNC_SELECT_EXP_KEY = "config.selectCheckpointExperimentKey"
 FUNC_OVERRIDE = "store.AutoCompactOverride"
+
+# Above this threshold (1M - 256K = 786,432 on Gemini 4), cap the conservative
+# output-token reserve to 64K (65,536) and relax the SAME_MODEL secondary clamp
+# & validator so high-output models can actually reach 900K / 983K.
+HIGH_OUTPUT_RESERVE_THRESHOLD = 786432
 
 NOP_ARM64 = struct.pack("<I", 0xD503201F)
 RET_TRUE_ARM64 = struct.pack("<II", 0x52800020, 0xD65F03C0)      # mov w0,#1 ; ret
@@ -683,6 +690,184 @@ def patch_gate3b_exp_checkpoint(data, funcs, text_va, text_off, arch):
 
 
 # --------------------------------------------------------------------------
+# Gate 3C: Cap conservative output-token reserve to 64K & relax SAME_MODEL
+#          secondary clamp in utils.ClampCheckpointConfigForModelInfo
+# --------------------------------------------------------------------------
+
+def patch_gate3c_output_reserve(data, funcs, text_va, text_off, arch, target_limit=None):
+    target = int(target_limit) if target_limit is not None else 0
+    enable = (target == 0 or target > HIGH_OUTPUT_RESERVE_THRESHOLD)
+
+    if arch != "arm64":
+        return False, f"[Gate 3C] output-reserve cap skipped on {arch}"
+
+    changes = []
+    notes = []
+
+    # Part 1: utils.GetCheckpointConfig reserve cap (max(maxOutput, 40000) -> 65536)
+    if FUNC_CHECKPOINT in funcs:
+        entryoff, size = funcs[FUNC_CHECKPOINT]
+        size = size or 0x600
+        fn_off = text_off + entryoff
+        fn_va = text_va + entryoff
+        body = bytes(data[fn_off:fn_off + size])
+        matched = False
+        for rel in range(0, len(body) - 16, 4):
+            w0, w1, w2, w3 = struct.unpack_from("<IIII", body, rel)
+            if (w0 & 0xFFFFFFE0) != 0xD2938800 or w2 != w0:
+                continue
+            r6 = w0 & 0x1F
+            if (w1 & 0xFFE0FC1F) != 0xEB00001F or ((w1 >> 16) & 0x1F) != r6:
+                continue
+            r5 = (w1 >> 5) & 0x1F
+            orig_w3 = 0x9A80C000 | (r6 << 16) | (r5 << 5) | r5
+            patched_w3 = 0xB27003E0 | r5  # orr xR5, xzr, #0x10000 (65,536)
+            if w3 not in (orig_w3, patched_w3):
+                continue
+            matched = True
+            site = fn_off + rel + 12
+            if enable:
+                if w3 == patched_w3:
+                    notes.append("reserve already 64K")
+                else:
+                    data[site:site + 4] = struct.pack("<I", patched_w3)
+                    changes.append(f"reserve->64K @ {fn_va + rel + 12:#x}")
+            else:
+                if w3 == orig_w3:
+                    notes.append("reserve stock")
+                else:
+                    data[site:site + 4] = struct.pack("<I", orig_w3)
+                    changes.append(f"reserve->stock @ {fn_va + rel + 12:#x}")
+            break
+        if not matched:
+            raise PatchError(f"{FUNC_CHECKPOINT}: arm64 output-reserve site not found")
+
+    # Part 2: utils.ClampCheckpointConfigForModelInfo SAME_MODEL secondary clamp
+    if FUNC_CLAMP_CHECKPOINT in funcs:
+        entryoff, size = funcs[FUNC_CLAMP_CHECKPOINT]
+        size = size or 0x200
+        fn_off = text_off + entryoff
+        fn_va = text_va + entryoff
+        body = bytes(data[fn_off:fn_off + size])
+        matched = False
+        for rel in range(0, len(body) - 20, 4):
+            w0, w1, w2, w3, w4 = struct.unpack_from("<IIIII", body, rel)
+            if (w0 & 0xFFC00000) != 0xB9400000 or ((w0 >> 10) & 0xFFF) != 3:
+                continue
+            r3 = (w0 >> 5) & 0x1F
+            r4 = w0 & 0x1F
+            if (w1 & 0xFFE0FC00) != 0xCB000000:
+                continue
+            r1 = w1 & 0x1F
+            if ((w1 >> 5) & 0x1F) != r1:
+                continue
+            if w2 != (0x6B00001F | (r1 << 16) | (r4 << 5)):
+                continue
+            if w3 != (0x9A808000 | (r4 << 16) | (r1 << 5) | r1):
+                continue
+            orig_w4 = 0xB9000C00 | (r3 << 5) | r1  # str wR1, [xR3, #0xc]
+            patched_w4 = 0xD503201F                # nop
+            if w4 not in (orig_w4, patched_w4):
+                continue
+            matched = True
+            site = fn_off + rel + 16
+            if enable:
+                if w4 == patched_w4:
+                    notes.append("clamp already relaxed")
+                else:
+                    data[site:site + 4] = struct.pack("<I", patched_w4)
+                    changes.append(f"clamp nop @ {fn_va + rel + 16:#x}")
+            else:
+                if w4 == orig_w4:
+                    notes.append("clamp stock")
+                else:
+                    data[site:site + 4] = struct.pack("<I", orig_w4)
+                    changes.append(f"clamp restored @ {fn_va + rel + 16:#x}")
+            break
+        if not matched:
+            raise PatchError(f"{FUNC_CLAMP_CHECKPOINT}: arm64 SAME_MODEL clamp site not found")
+    else:
+        notes.append("clamp symbol absent")
+
+    if changes:
+        return True, f"[Gate 3C] high-output reserve/clamp: {', '.join(changes)}"
+    return False, f"[Gate 3C] high-output reserve/clamp: {', '.join(notes) or 'unchanged'}"
+
+
+# --------------------------------------------------------------------------
+# Gate 3D: Relax SAME_MODEL upper-bound check in
+#          utils.ValidateCheckpointConfigForModelInfo
+# --------------------------------------------------------------------------
+
+def patch_gate3d_validate_same_model(data, funcs, text_va, text_off, arch, target_limit=None):
+    target = int(target_limit) if target_limit is not None else 0
+    enable = (target == 0 or target > HIGH_OUTPUT_RESERVE_THRESHOLD)
+
+    if arch != "arm64":
+        return False, f"[Gate 3D] SAME_MODEL validator skipped on {arch}"
+    if FUNC_VALIDATE_CHECKPOINT not in funcs:
+        return False, f"[Gate 3D] {FUNC_VALIDATE_CHECKPOINT}: symbol absent, skipped"
+
+    entryoff, size = funcs[FUNC_VALIDATE_CHECKPOINT]
+    size = size or 0x400
+    fn_off = text_off + entryoff
+    fn_va = text_va + entryoff
+    body = bytes(data[fn_off:fn_off + size])
+
+    for rel in range(0, len(body) - 32, 4):
+        w0, w1, w2, w3, w4, w5, w6, w7 = struct.unpack_from("<IIIIIIII", body, rel)
+        if (w0 & 0xFFC00000) != 0xB9400000 or ((w0 >> 10) & 0xFFF) != 3:
+            continue
+        r5 = w0 & 0x1F
+        if (w1 & 0xFFFFFC00) != 0x93407C00:
+            continue
+        r3 = w1 & 0x1F
+        if ((w1 >> 5) & 0x1F) != r3:
+            continue
+        if (w2 & 0xFFFFFC1F) != 0x7100001F:
+            continue
+        r4 = (w2 >> 5) & 0x1F
+        if w3 != (0x9A9FC000 | (r4 << 5) | r4):
+            continue
+        if w4 != (0x93407C00 | (r4 << 5) | r4):
+            continue
+        if w5 != (0xCB000000 | (r4 << 16) | (r3 << 5) | r3):
+            continue
+        if w6 != (0xEB00001F | (r3 << 16) | (r5 << 5)):
+            continue
+
+        is_ble = (w7 & 0xFF00001F) == 0x5400000D
+        is_b = (w7 & 0xFC000000) == 0x14000000
+        if not (is_ble or is_b):
+            continue
+
+        if is_ble:
+            imm = (w7 >> 5) & 0x7FFFF
+            orig_w7 = w7
+            patched_w7 = 0x14000000 | imm
+        else:
+            imm = w7 & 0x3FFFFFF
+            if imm > 0x7FFFF:
+                continue
+            orig_w7 = 0x5400000D | (imm << 5)
+            patched_w7 = w7
+
+        site = fn_off + rel + 28
+        if enable:
+            if is_b:
+                return False, f"[Gate 3D] {FUNC_VALIDATE_CHECKPOINT}: already relaxed"
+            data[site:site + 4] = struct.pack("<I", patched_w7)
+            return True, f"[Gate 3D] {FUNC_VALIDATE_CHECKPOINT}: relaxed SAME_MODEL check @ {fn_va + rel + 28:#x}"
+        else:
+            if is_ble:
+                return False, f"[Gate 3D] {FUNC_VALIDATE_CHECKPOINT}: stock"
+            data[site:site + 4] = struct.pack("<I", orig_w7)
+            return True, f"[Gate 3D] {FUNC_VALIDATE_CHECKPOINT}: restored SAME_MODEL check @ {fn_va + rel + 28:#x}"
+
+    raise PatchError(f"{FUNC_VALIDATE_CHECKPOINT}: arm64 SAME_MODEL validation site not found")
+
+
+# --------------------------------------------------------------------------
 # Bonus Patch 4 (arm64 optional): restore AGY_CLI_AUTO_COMPACT_OVERRIDE
 # --------------------------------------------------------------------------
 
@@ -893,6 +1078,8 @@ def main():
         FUNC_STORE_CW,
         FUNC_STORE_CHOICE,
         FUNC_CHECKPOINT,
+        FUNC_CLAMP_CHECKPOINT,
+        FUNC_VALIDATE_CHECKPOINT,
         FUNC_EXP_CHECKPOINT,
         FUNC_OVERRIDE,
         "strings.TrimSpace",
@@ -910,18 +1097,25 @@ def main():
 
     is_server_only = (FUNC_OFFERS not in funcs and FUNC_STORE_CW not in funcs)
     if is_server_only:
-        print("[i] mode   : standalone language_server (Gate 3A + Gate 3B)")
-        patch_pipeline = (patch_gate3a_checkpoint, patch_gate3b_exp_checkpoint)
+        print("[i] mode   : standalone language_server (Gate 3A + Gate 3B + Gate 3C + Gate 3D)")
+        patch_pipeline = (
+            patch_gate3a_checkpoint,
+            patch_gate3b_exp_checkpoint,
+            patch_gate3c_output_reserve,
+            patch_gate3d_validate_same_model,
+        )
     else:
         patch_pipeline = (
             patch_gate1_ui,
             patch_gate2_store,
             patch_gate3a_checkpoint,
             patch_gate3b_exp_checkpoint,
+            patch_gate3c_output_reserve,
+            patch_gate3d_validate_same_model,
         )
 
     for patch_fn in patch_pipeline:
-        if patch_fn == patch_gate3a_checkpoint:
+        if patch_fn in (patch_gate3a_checkpoint, patch_gate3c_output_reserve, patch_gate3d_validate_same_model):
             changed, msg = patch_fn(data, funcs, text_va, text_off, arch, target_limit=args.limit)
         else:
             changed, msg = patch_fn(data, funcs, text_va, text_off, arch)

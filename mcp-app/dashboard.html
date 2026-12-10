@@ -2715,7 +2715,7 @@ z-index: 1;
 }
 .radio-card-grid {
 display: grid;
-grid-template-columns: repeat(3, minmax(0, 1fr));
+grid-template-columns: repeat(2, minmax(0, 1fr));
 gap: 10px;
 }
 @media (max-width: 640px) {
@@ -5232,6 +5232,14 @@ color: var(--foreground);
 <span class="badge badge-secondary fit-badge" data-slot="badge">~1.8x 消耗</span>
 <span class="text-xs text-muted">长上下文分析</span>
 </button>
+<button type="button" class="radio-card" role="radio" data-preset="983k" aria-checked="false">
+<div class="radio-card-top">
+<span class="radio-card-size mono">983K</span>
+<span class="radio-indicator" aria-hidden="true"></span>
+</div>
+<span class="badge badge-secondary fit-badge" data-slot="badge">1M - 64K</span>
+<span class="text-xs text-muted">极限长上下文</span>
+</button>
 </div>
 </fieldset>
 <div class="target-list">
@@ -5274,7 +5282,7 @@ color: var(--foreground);
 <div class="card-header" data-slot="card-header">
 <div class="card-title-block">
 <h2 class="card-title" data-slot="card-title">版本更新管理</h2>
-<div class="card-subtitle mono" data-slot="card-description">q1uuuu/agy-context</div>
+<div class="card-subtitle mono" data-slot="card-description">rmqg/agy-context · tracks q1uuuu</div>
 </div>
 <span id="sy-ver-badge" class="badge card-action" data-slot="card-action">检测中...</span>
 </div>
@@ -9984,7 +9992,7 @@ async function loadUnlockStatus(force = false) {
 }
 
 function setPresetRadioSelection(preset) {
-  const target = ['256k', '512k', '900k'].includes(preset) ? preset : '512k';
+  const target = ['256k', '512k', '900k', '983k'].includes(preset) ? preset : '512k';
   for (const card of document.querySelectorAll('#sy-preset-group [role="radio"]')) {
     card.setAttribute('aria-checked', String(card.dataset.preset === target));
   }
@@ -10835,10 +10843,10 @@ function wireEvents() {
     withButtonLoading($('sy-check-update'), '检查中...', () => loadUpdateStatus(true))
   );
   $('btn-help-guide')?.addEventListener('click', () =>
-    openExternalUrl('https://github.com/q1uuuu/agy-context/blob/master/GUIDE.md')
+    openExternalUrl('https://github.com/rmqg/agy-context/blob/master/GUIDE.md')
   );
   $('sy-open-repo').addEventListener('click', () =>
-    openExternalUrl('https://github.com/q1uuuu/agy-context')
+    openExternalUrl('https://github.com/rmqg/agy-context')
   );
   $('sy-apply-update').addEventListener('click', () =>
     withButtonLoading($('sy-apply-update'), '升级中...', async () => {

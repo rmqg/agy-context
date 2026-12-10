@@ -2152,7 +2152,7 @@ async function loadUnlockStatus(force = false) {
 }
 
 function setPresetRadioSelection(preset) {
-  const target = ['256k', '512k', '900k'].includes(preset) ? preset : '512k';
+  const target = ['256k', '512k', '900k', '983k'].includes(preset) ? preset : '512k';
   for (const card of document.querySelectorAll('#sy-preset-group [role="radio"]')) {
     card.setAttribute('aria-checked', String(card.dataset.preset === target));
   }
@@ -3003,10 +3003,10 @@ function wireEvents() {
     withButtonLoading($('sy-check-update'), '检查中...', () => loadUpdateStatus(true))
   );
   $('btn-help-guide')?.addEventListener('click', () =>
-    openExternalUrl('https://github.com/q1uuuu/agy-context/blob/master/GUIDE.md')
+    openExternalUrl('https://github.com/rmqg/agy-context/blob/master/GUIDE.md')
   );
   $('sy-open-repo').addEventListener('click', () =>
-    openExternalUrl('https://github.com/q1uuuu/agy-context')
+    openExternalUrl('https://github.com/rmqg/agy-context')
   );
   $('sy-apply-update').addEventListener('click', () =>
     withButtonLoading($('sy-apply-update'), '升级中...', async () => {

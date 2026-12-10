@@ -24,6 +24,7 @@ const BACKUP_META_FILE = path.join(BACKUPS_DIR, 'backup-meta.json');
 
 // Supported presets and their nominal/effective token budget
 export const PRESET_LIMITS = {
+  '983k': 983040,  // ~1M token budget (1M - 64K reserve)
   '900k': 900000,  // 900K token budget
   '512k': 512000,  // 512K token budget
   '256k': 256000   // 256K nominal official clamp limit
@@ -926,7 +927,7 @@ export function savePreset(preset) {
     if (fs.existsSync(cliSettingsPath)) {
       const settings = JSON.parse(fs.readFileSync(cliSettingsPath, 'utf8'));
       let cwVal = '512K';
-      if (validKey === '900k') cwVal = '900K';
+      if (validKey === '983k' || validKey === '900k') cwVal = '900K';
       else if (validKey === '256k') cwVal = '256K';
 
       settings.contextWindow = cwVal;

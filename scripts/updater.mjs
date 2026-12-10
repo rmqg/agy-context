@@ -20,7 +20,8 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const PLUGIN_ROOT = path.resolve(__dirname, '..');
-export const GITHUB_REPO = 'q1uuuu/agy-context';
+export const GITHUB_REPO = 'rmqg/agy-context';
+export const UPSTREAM_REPO = 'q1uuuu/agy-context';
 
 /**
  * Compares two Semver version strings (e.g. "1.1.0" vs "1.0.0")
@@ -252,6 +253,27 @@ export async function checkForUpdates() {
 
   const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
 
+  // 3. Also check upstream (q1uuuu/agy-context) for new releases so fork stays informed without overwriting local patches
+  let upstreamVersion = null;
+  let upstreamHasUpdate = false;
+  if (UPSTREAM_REPO && UPSTREAM_REPO !== GITHUB_REPO) {
+    try {
+      const upRes = await fetchUrl(`https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest`, {
+        timeout: 3000,
+        headers: { 'Accept': 'application/vnd.github.v3+json' }
+      });
+      if (upRes.statusCode === 200) {
+        const upRel = JSON.parse(upRes.data.toString('utf8'));
+        upstreamVersion = (upRel.tag_name || '').replace(/^v/, '');
+        upstreamHasUpdate = compareSemver(upstreamVersion, currentVersion) > 0;
+        if (upstreamHasUpdate) {
+          const note = `[Upstream] ${UPSTREAM_REPO} released v${upstreamVersion} (sync fork before updating).`;
+          changelog = changelog ? `${note}\n\n${changelog}` : note;
+        }
+      }
+    } catch (e) {}
+  }
+
   return {
     hasUpdate,
     currentVersion,
@@ -260,7 +282,10 @@ export async function checkForUpdates() {
     releaseDate,
     changelog: changelog.trim() || '无详细更新说明。',
     downloadUrl,
-    htmlUrl
+    htmlUrl,
+    upstreamRepo: UPSTREAM_REPO,
+    upstreamVersion,
+    upstreamHasUpdate
   };
 }
 
