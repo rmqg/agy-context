@@ -59,13 +59,16 @@ ENV_NAME = b"AGY_CLI_AUTO_COMPACT_OVERRIDE"
 
 FUNC_OFFERS = "model.SelectorModel.offersContextWindow"
 FUNC_STORE_CW = "store.(*Store).ContextWindow"
+FUNC_STORE_ACW = "store.(*Store).AutoCompactWindow"
 FUNC_STORE_CHOICE = "store.(*Store).ContextWindowChoice"
 FUNC_CHECKPOINT = "utils.GetCheckpointConfig"
 FUNC_CLAMP_CHECKPOINT = "utils.ClampCheckpointConfigForModelInfo"
 FUNC_VALIDATE_CHECKPOINT = "utils.ValidateCheckpointConfigForModelInfo"
 FUNC_EXP_CHECKPOINT = "config.applyFeatureProviderCheckpointOverrideConfig"
+FUNC_EXP_CHECKPOINT_HELPER = "config.applyCheckpointExperimentOverride"
 FUNC_SELECT_EXP_KEY = "config.selectCheckpointExperimentKey"
 FUNC_OVERRIDE = "store.AutoCompactOverride"
+FUNC_OVERRIDE_SPEC = "store.AutoCompactOverrideSpec"
 
 # Above this threshold (1M - 256K = 786,432 on Gemini 4), cap the conservative
 # output-token reserve to 64K (65,536) and relax the SAME_MODEL secondary clamp
@@ -392,6 +395,107 @@ def _try_arm64_rich_gate2(data, funcs, text_va, text_off):
     )
 
 
+def _try_arm64_autocompact_gate2(data, funcs, text_va, text_off):
+    """agy CLI v1.5.32+ moved ContextWindow logic into Store.AutoCompactWindow.
+
+    Preserve AutoCompactOverride priority, then call ContextWindowChoice at the
+    existing post-override `bl` site (preserving Go PCDATA stack maps) and jump
+    to an existing epilogue that zeroes the second return value (x2, x3).
+
+    Returns (handled: bool, changed: bool, message: str).
+    """
+    if FUNC_STORE_ACW not in funcs or FUNC_OVERRIDE not in funcs:
+        return False, False, ""
+
+    acw_entry, acw_size = funcs[FUNC_STORE_ACW]
+    ch_entry, _ = funcs[FUNC_STORE_CHOICE]
+    ov_entry, _ = funcs[FUNC_OVERRIDE]
+
+    fn_off = text_off + acw_entry
+    fn_va = text_va + acw_entry
+    ch_va = text_va + ch_entry
+    ov_va = text_va + ov_entry
+
+    if acw_size < 0x100:
+        return False, False, ""
+
+    # 1. Locate `bl store.AutoCompactOverride` + `cbnz x1, <override_ret>`
+    bl_ov_rel = None
+    for rel in range(0, acw_size - 24, 4):
+        w = struct.unpack_from("<I", data, fn_off + rel)[0]
+        if decode_bl_target(fn_va + rel, w) == ov_va:
+            bl_ov_rel = rel
+            break
+    if bl_ov_rel is None:
+        return False, False, ""
+
+    w_cbnz = struct.unpack_from("<I", data, fn_off + bl_ov_rel + 4)[0]
+    if (w_cbnz & 0xFF00001F) != 0xB5000001:  # cbnz x1, <override_ret>
+        return False, False, ""
+    imm19 = (w_cbnz >> 5) & 0x7FFFF
+    if imm19 & 0x40000:
+        imm19 -= 0x80000
+    ov_ret_rel = bl_ov_rel + 4 + imm19 * 4
+    if not (bl_ov_rel + 20 <= ov_ret_rel < acw_size - 20):
+        return False, False, ""
+
+    # 2. Locate `str x0, [sp, #imm]` before `bl store.AutoCompactOverride` (saves s *Store)
+    ldr_x0_sp = None
+    for rel in range(0, bl_ov_rel, 4):
+        w = struct.unpack_from("<I", data, fn_off + rel)[0]
+        if (w & 0xFFC003FF) == 0xF90003E0:
+            ldr_x0_sp = 0xF94003E0 | (w & 0x003FFC00)
+            break
+    if ldr_x0_sp is None:
+        return False, False, ""
+
+    # 3. Locate the existing `bl` between `cbnz` and `ov_ret_rel` to reuse its PCDATA PC
+    site_rel = bl_ov_rel + 8
+    bl_next_rel = None
+    for rel in range(site_rel + 4, ov_ret_rel - 4, 4):
+        w = struct.unpack_from("<I", data, fn_off + rel)[0]
+        if (w & 0xFC000000) == 0x94000000:  # bl <target>
+            bl_next_rel = rel
+            break
+    if bl_next_rel is None or bl_next_rel + 8 > ov_ret_rel:
+        return False, False, ""
+
+    # 4. Locate epilogue sequence: mov x2, xzr ; mov x3, xzr ; ldur x29 ; ldr x30 ; ret
+    epi_rel = None
+    for rel in range(ov_ret_rel, acw_size - 20, 4):
+        w0, w1, w2, w3, w4 = struct.unpack_from("<IIIII", data, fn_off + rel)
+        if (
+            w0 == 0xAA1F03E2
+            and w1 == 0xAA1F03E3
+            and w2 == 0xF85F83FD
+            and (w3 & 0xFFE00FFF) == 0xF84007FE
+            and w4 == 0xD65F03C0
+        ):
+            epi_rel = rel
+            break
+    if epi_rel is None:
+        return False, False, ""
+
+    nop_count = (bl_next_rel - site_rel - 4) // 4
+    bl_choice = encode_bl(fn_va + bl_next_rel, ch_va)
+    b_epi = encode_b(fn_va + bl_next_rel + 4, fn_va + epi_rel)
+    patch_blob = (
+        struct.pack("<I", ldr_x0_sp)
+        + NOP_ARM64 * nop_count
+        + struct.pack("<II", bl_choice, b_epi)
+    )
+
+    site_off = fn_off + site_rel
+    if bytes(data[site_off:site_off + len(patch_blob)]) == patch_blob:
+        return True, False, f"[Gate 2] {FUNC_STORE_ACW}: already patched"
+
+    data[site_off:site_off + len(patch_blob)] = patch_blob
+    return True, True, (
+        f"[Gate 2] {FUNC_STORE_ACW}: call {FUNC_STORE_CHOICE} "
+        f"@ {fn_va + bl_next_rel:#x} + zero-spec epilogue @ {fn_va + epi_rel:#x}"
+    )
+
+
 def patch_gate2_store(data, funcs, text_va, text_off, arch):
     for sym in (FUNC_STORE_CW, FUNC_STORE_CHOICE):
         if sym not in funcs:
@@ -404,6 +508,9 @@ def patch_gate2_store(data, funcs, text_va, text_off, arch):
     ch_va = text_va + ch_entry
 
     if arch == "arm64":
+        handled, changed, msg = _try_arm64_autocompact_gate2(data, funcs, text_va, text_off)
+        if handled:
+            return changed, msg
         entry_jmp = struct.pack("<I", encode_b(fn_va, ch_va))
         if bytes(data[fn_off:fn_off + 4]) == entry_jmp:
             return False, f"[Gate 2] {FUNC_STORE_CW}: already patched (entry jump)"
@@ -596,97 +703,160 @@ def patch_gate3a_checkpoint(data, funcs, text_va, text_off, arch, target_limit=N
 
 
 # --------------------------------------------------------------------------
-# Gate 3B: config.applyFeatureProviderCheckpointOverrideConfig
+# Gate 3B: config.applyCheckpointExperimentOverride /
+#          config.applyFeatureProviderCheckpointOverrideConfig
 #          prevent CASCADE_USE_EXPERIMENT_CHECKPOINTER from resetting 256K
 # --------------------------------------------------------------------------
 
 def patch_gate3b_exp_checkpoint(data, funcs, text_va, text_off, arch):
-    if FUNC_EXP_CHECKPOINT not in funcs:
-        raise PatchError(f"symbol not found: {FUNC_EXP_CHECKPOINT}")
-    entryoff, size = funcs[FUNC_EXP_CHECKPOINT]
-    if size == 0:
-        size = 0x200
-    fn_off = text_off + entryoff
-    fn_va = text_va + entryoff
-    body = bytes(data[fn_off:fn_off + size])
+    # Antigravity v2.41.1+ extracted the experiment-override merge logic into
+    # config.applyCheckpointExperimentOverride while keeping
+    # config.applyFeatureProviderCheckpointOverrideConfig as a thin wrapper.
+    candidates = [
+        sym for sym in (FUNC_EXP_CHECKPOINT_HELPER, FUNC_EXP_CHECKPOINT)
+        if sym in funcs
+    ]
+    if not candidates:
+        raise PatchError(
+            f"symbol not found: {FUNC_EXP_CHECKPOINT} (or {FUNC_EXP_CHECKPOINT_HELPER})"
+        )
 
     if arch == "arm64":
         # Primary: clear expCp.MaxTokenLimit ([x0, #0xc] = 0) before MergeConfigsDedup
-        for rel in range(4, len(body) - 16, 4):
-            w_prev, w0, w1 = struct.unpack_from("<III", body, rel - 4)
-            if (w_prev & 0xFC000000) != 0x94000000:
-                continue
-            if (w0 & 0xFF00001F) == 0xB4000000 and w1 == 0xB9000C1F:
-                return False, f"[Gate 3B] {FUNC_EXP_CHECKPOINT}: already patched"
-            if (w0 & 0xFF00001F) != 0xB4000001:  # cbz x1, <merge_prep>
-                continue
-            imm19 = (w0 >> 5) & 0x7FFFF
-            if imm19 & 0x40000:
-                imm19 -= 0x80000
-            span = imm19 * 4
-            if not (8 <= span <= 64 and rel + span + 8 <= len(body)):
-                continue
-            wm0, wm1 = struct.unpack_from("<II", body, rel + span)
-            if (wm0 & 0xFFC003FF) == 0xF94003E1 and wm1 == 0xAA0003E2:
-                cbz_x0 = w0 & 0xFFFFFFE0          # cbz x0, <merge_prep>
-                str_wzr = 0xB9000C1F              # str wzr, [x0, #0xc]
-                blob = (
-                    struct.pack("<II", cbz_x0, str_wzr)
-                    + NOP_ARM64 * ((span - 8) // 4)
-                )
-                data[fn_off + rel:fn_off + rel + span] = blob
-                return True, (
-                    f"[Gate 3B] {FUNC_EXP_CHECKPOINT}: zeroed expCp.MaxTokenLimit "
-                    f"@ {fn_va + rel:#x} (cbz x0 + str wzr,[x0,#0xc])"
-                )
+        for sym in candidates:
+            entryoff, size = funcs[sym]
+            if size == 0:
+                size = 0x200
+            fn_off = text_off + entryoff
+            fn_va = text_va + entryoff
+            body = bytes(data[fn_off:fn_off + size])
+
+            for rel in range(4, len(body) - 16, 4):
+                w_prev, w0, w1 = struct.unpack_from("<III", body, rel - 4)
+                if (w_prev & 0xFC000000) != 0x94000000:
+                    continue
+                if (w0 & 0xFF00001F) == 0xB4000000 and w1 == 0xB9000C1F:
+                    return False, f"[Gate 3B] {sym}: already patched"
+                if (w0 & 0xFF00001F) != 0xB4000001:  # cbz x1, <merge_prep>
+                    continue
+                imm19 = (w0 >> 5) & 0x7FFFF
+                if imm19 & 0x40000:
+                    imm19 -= 0x80000
+                span = imm19 * 4
+                if not (8 <= span <= 64 and rel + span + 8 <= len(body)):
+                    continue
+                wm0, wm1 = struct.unpack_from("<II", body, rel + span)
+                if (wm0 & 0xFFC003FF) == 0xF94003E1 and wm1 == 0xAA0003E2:
+                    cbz_x0 = w0 & 0xFFFFFFE0          # cbz x0, <merge_prep>
+                    str_wzr = 0xB9000C1F              # str wzr, [x0, #0xc]
+                    blob = (
+                        struct.pack("<II", cbz_x0, str_wzr)
+                        + NOP_ARM64 * ((span - 8) // 4)
+                    )
+                    data[fn_off + rel:fn_off + rel + span] = blob
+                    return True, (
+                        f"[Gate 3B] {sym}: zeroed expCp.MaxTokenLimit "
+                        f"@ {fn_va + rel:#x} (cbz x0 + str wzr,[x0,#0xc])"
+                    )
 
         # Fallback: bypass HasFlag(expKey) branch after selectCheckpointExperimentKey
         if FUNC_SELECT_EXP_KEY in funcs:
             sel_va = text_va + funcs[FUNC_SELECT_EXP_KEY][0]
-            for rel in range(0, len(body) - 16, 4):
-                w = struct.unpack_from("<I", body, rel)[0]
-                if decode_bl_target(fn_va + rel, w) != sel_va:
-                    continue
-                for scan in range(rel + 4, min(rel + 72, len(body) - 4), 4):
-                    wb, wn = struct.unpack_from("<II", body, scan)
-                    if (wb & 0xFFFFFC1F) != 0xD63F0000:  # blr xR
-                        continue
-                    if wn == 0xD503201F:
-                        return False, f"[Gate 3B] {FUNC_EXP_CHECKPOINT}: already patched"
-                    if (wn & 0xFFFE001F) == 0x37000000 or (wn & 0x7F00001F) == 0x35000000:
-                        data[fn_off + scan + 4:fn_off + scan + 8] = NOP_ARM64
-                        return True, (
-                            f"[Gate 3B] {FUNC_EXP_CHECKPOINT}: bypassed HasFlag "
-                            f"override @ {fn_va + scan + 4:#x}"
-                        )
-        raise PatchError(f"{FUNC_EXP_CHECKPOINT}: arm64 override site not found")
+            for sym in candidates:
+                entryoff, size = funcs[sym]
+                if size == 0:
+                    size = 0x200
+                fn_off = text_off + entryoff
+                fn_va = text_va + entryoff
+                body = bytes(data[fn_off:fn_off + size])
 
-    # x86-64: bypass HasFlag(expKey) `test %al,%al ; jne ...` after selectCheckpointExperimentKey
+                for rel in range(0, len(body) - 16, 4):
+                    w = struct.unpack_from("<I", body, rel)[0]
+                    if decode_bl_target(fn_va + rel, w) != sel_va:
+                        continue
+                    for scan in range(rel + 4, min(rel + 72, len(body) - 4), 4):
+                        wb, wn = struct.unpack_from("<II", body, scan)
+                        if (wb & 0xFFFFFC1F) != 0xD63F0000:  # blr xR
+                            continue
+                        branch_va = fn_va + scan + 4
+                        if wn == 0xD503201F or (wn & 0xFC000000) == 0x14000000:
+                            return False, f"[Gate 3B] {sym}: already patched"
+                        # Positive branch (if HasFlag -> override): nop out
+                        if (wn & 0xFFFE001F) == 0x37000000 or (wn & 0x7F00001F) == 0x35000000:
+                            data[fn_off + scan + 4:fn_off + scan + 8] = NOP_ARM64
+                            return True, (
+                                f"[Gate 3B] {sym}: bypassed HasFlag "
+                                f"override @ {branch_va:#x}"
+                            )
+                        # Negative branch (if !HasFlag -> return defaultCp): force unconditional b
+                        if (wn & 0xFFFE001F) == 0x36000000:  # tbz w0, #0, <target>
+                            imm14 = (wn >> 5) & 0x3FFF
+                            if imm14 & 0x2000:
+                                imm14 -= 0x4000
+                            b_word = encode_b(branch_va, branch_va + imm14 * 4)
+                            data[fn_off + scan + 4:fn_off + scan + 8] = struct.pack("<I", b_word)
+                            return True, (
+                                f"[Gate 3B] {sym}: bypassed HasFlag "
+                                f"override @ {branch_va:#x} (tbz -> b)"
+                            )
+                        if (wn & 0x7F00001F) == 0x34000000:  # cbz w0/x0, <target>
+                            imm19 = (wn >> 5) & 0x7FFFF
+                            if imm19 & 0x40000:
+                                imm19 -= 0x80000
+                            b_word = encode_b(branch_va, branch_va + imm19 * 4)
+                            data[fn_off + scan + 4:fn_off + scan + 8] = struct.pack("<I", b_word)
+                            return True, (
+                                f"[Gate 3B] {sym}: bypassed HasFlag "
+                                f"override @ {branch_va:#x} (cbz -> b)"
+                            )
+        raise PatchError(f"{', '.join(candidates)}: arm64 override site not found")
+
+    # x86-64: bypass HasFlag(expKey) branch after selectCheckpointExperimentKey
     if FUNC_SELECT_EXP_KEY not in funcs:
         raise PatchError(f"symbol not found: {FUNC_SELECT_EXP_KEY}")
     sel_va = text_va + funcs[FUNC_SELECT_EXP_KEY][0]
-    for rel in range(0, len(body) - 12):
-        if body[rel] != 0xE8:
-            continue
-        disp = struct.unpack_from("<i", body, rel + 1)[0]
-        if fn_va + rel + 5 + disp != sel_va:
-            continue
-        window = body[rel + 5:min(len(body), rel + 105)]
-        t_idx = window.find(b"\x84\xc0")  # test %al, %al
-        if t_idx < 0:
-            continue
-        j_off = rel + 5 + t_idx + 2
-        if body[j_off:j_off + 2] == b"\x90\x90":
-            return False, f"[Gate 3B] {FUNC_EXP_CHECKPOINT}: already patched"
-        if body[j_off] == 0x75:  # jne rel8
-            data[fn_off + j_off:fn_off + j_off + 2] = b"\x90\x90"
-            return True, (f"[Gate 3B] {FUNC_EXP_CHECKPOINT}: bypassed HasFlag "
-                          f"override @ {fn_va + j_off:#x} (2x nop)")
-        if body[j_off:j_off + 2] == b"\x0f\x85":  # jne rel32
-            data[fn_off + j_off:fn_off + j_off + 6] = b"\x90" * 6
-            return True, (f"[Gate 3B] {FUNC_EXP_CHECKPOINT}: bypassed HasFlag "
-                          f"override @ {fn_va + j_off:#x} (6x nop)")
-    raise PatchError(f"{FUNC_EXP_CHECKPOINT}: x86-64 override site not found")
+    for sym in candidates:
+        entryoff, size = funcs[sym]
+        if size == 0:
+            size = 0x200
+        fn_off = text_off + entryoff
+        fn_va = text_va + entryoff
+        body = bytes(data[fn_off:fn_off + size])
+
+        for rel in range(0, len(body) - 12):
+            if body[rel] != 0xE8:
+                continue
+            disp = struct.unpack_from("<i", body, rel + 1)[0]
+            if fn_va + rel + 5 + disp != sel_va:
+                continue
+            window = body[rel + 5:min(len(body), rel + 105)]
+            t_idx = window.find(b"\x84\xc0")  # test %al, %al
+            if t_idx < 0:
+                continue
+            j_off = rel + 5 + t_idx + 2
+            if (
+                body[j_off:j_off + 2] == b"\x90\x90"
+                or body[j_off] == 0xEB
+                or body[j_off:j_off + 2] == b"\x90\xe9"
+            ):
+                return False, f"[Gate 3B] {sym}: already patched"
+            if body[j_off] == 0x75:  # jne rel8 (if HasFlag -> override)
+                data[fn_off + j_off:fn_off + j_off + 2] = b"\x90\x90"
+                return True, (f"[Gate 3B] {sym}: bypassed HasFlag "
+                              f"override @ {fn_va + j_off:#x} (2x nop)")
+            if body[j_off:j_off + 2] == b"\x0f\x85":  # jne rel32
+                data[fn_off + j_off:fn_off + j_off + 6] = b"\x90" * 6
+                return True, (f"[Gate 3B] {sym}: bypassed HasFlag "
+                              f"override @ {fn_va + j_off:#x} (6x nop)")
+            if body[j_off] == 0x74:  # je rel8 (if !HasFlag -> return defaultCp)
+                data[fn_off + j_off] = 0xEB  # jmp rel8
+                return True, (f"[Gate 3B] {sym}: bypassed HasFlag "
+                              f"override @ {fn_va + j_off:#x} (je -> jmp)")
+            if body[j_off:j_off + 2] == b"\x0f\x84":  # je rel32
+                data[fn_off + j_off:fn_off + j_off + 2] = b"\x90\xe9"  # nop ; jmp rel32
+                return True, (f"[Gate 3B] {sym}: bypassed HasFlag "
+                              f"override @ {fn_va + j_off:#x} (je -> nop+jmp)")
+    raise PatchError(f"{', '.join(candidates)}: x86-64 override site not found")
 
 
 # --------------------------------------------------------------------------
@@ -712,18 +882,32 @@ def patch_gate3c_output_reserve(data, funcs, text_va, text_off, arch, target_lim
         fn_va = text_va + entryoff
         body = bytes(data[fn_off:fn_off + size])
         matched = False
-        for rel in range(0, len(body) - 16, 4):
-            w0, w1, w2, w3 = struct.unpack_from("<IIII", body, rel)
+        for rel in range(0, len(body) - 20, 4):
+            w0, w1, w2, w3, w4 = struct.unpack_from("<IIIII", body, rel)
             if (w0 & 0xFFFFFFE0) != 0xD2938800 or w2 != w0:
                 continue
             r6 = w0 & 0x1F
             if (w1 & 0xFFE0FC1F) != 0xEB00001F or ((w1 >> 16) & 0x1F) != r6:
                 continue
             r5 = (w1 >> 5) & 0x1F
-            orig_w3 = 0x9A80C000 | (r6 << 16) | (r5 << 5) | r5
-            patched_w3 = 0xB27003E0 | r5  # orr xR5, xzr, #0x10000 (65,536)
-            if w3 not in (orig_w3, patched_w3):
+            if r5 == r6:
                 continue
+            orig_prefix = 0x9A80C000 | (r6 << 16) | (r5 << 5)
+            if (w3 & 0xFFFFFFE0) == orig_prefix:
+                rd = w3 & 0x1F
+            elif (w3 & 0xFFFFFFE0) == 0xB27003E0:
+                rd = w3 & 0x1F
+            else:
+                continue
+            if rd == 31:
+                continue
+            # Ensure the immediately following `cmp xRd, xCtx` consumes xRd
+            if (w4 & 0xFFE0FC1F) != 0xEB00001F or (
+                ((w4 >> 5) & 0x1F) != rd and ((w4 >> 16) & 0x1F) != rd
+            ):
+                continue
+            orig_w3 = orig_prefix | rd
+            patched_w3 = 0xB27003E0 | rd  # orr xRd, xzr, #0x10000 (65,536)
             matched = True
             site = fn_off + rel + 12
             if enable:
@@ -979,11 +1163,20 @@ def patch_env(data, funcs, text_va, text_off, arch):
     hits = [m.start() for m in re.finditer(re.escape(GETENV_STUB_ARM64), body)]
     if len(hits) != 1:
         # Check if `bl os.Getenv` is already wired inside store.AutoCompactOverride
+        # or (agy CLI v1.5.32+) natively restored in store.AutoCompactOverrideSpec.
         getenv_va = text_va + funcs["os.Getenv"][0]
-        for rel in range(0, len(body) - 4, 4):
-            w = struct.unpack_from("<I", body, rel)[0]
-            if decode_bl_target(site_va + rel, w) == getenv_va:
-                return False, f"[EnvFix] {FUNC_OVERRIDE}: already patched"
+        for sym in (FUNC_OVERRIDE, FUNC_OVERRIDE_SPEC):
+            if sym not in funcs:
+                continue
+            s_eoff, s_sz = funcs[sym]
+            s_off = text_off + s_eoff
+            s_va = text_va + s_eoff
+            s_body = bytes(data[s_off:s_off + (s_sz or 512)])
+            for rel in range(0, len(s_body) - 4, 4):
+                w = struct.unpack_from("<I", s_body, rel)[0]
+                if decode_bl_target(s_va + rel, w) == getenv_va:
+                    status = "already enabled natively" if sym == FUNC_OVERRIDE_SPEC else "already patched"
+                    return False, f"[EnvFix] {sym}: {status}"
         raise PatchError(f"{FUNC_OVERRIDE}: expected 1 folded Getenv stub, found {len(hits)}")
 
     site = start + hits[0]
@@ -1164,12 +1357,15 @@ def main():
     inspect_syms = (
         FUNC_OFFERS,
         FUNC_STORE_CW,
+        FUNC_STORE_ACW,
         FUNC_STORE_CHOICE,
         FUNC_CHECKPOINT,
         FUNC_CLAMP_CHECKPOINT,
         FUNC_VALIDATE_CHECKPOINT,
         FUNC_EXP_CHECKPOINT,
+        FUNC_EXP_CHECKPOINT_HELPER,
         FUNC_OVERRIDE,
+        FUNC_OVERRIDE_SPEC,
         "strings.TrimSpace",
         "os.Getenv",
     )
