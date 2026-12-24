@@ -482,7 +482,8 @@ async function runPatchDryRun(binaryPath, targetLimit) {
       const output = `${stdout || ''}\n${stderr || ''}`.trim();
       const gate3bPatched = output.includes('[=] [Gate 3B]');
       const gate3bUnpatched = output.includes('[*] [Gate 3B]');
-      const gate2Patched = output.includes('[=] [Gate 2]');
+      const gate2Skipped = /\[=\]\s+\[Gate 2\][^\n]*\(skipped\)/.test(output);
+      const gate2Patched = output.includes('[=] [Gate 2]') && !gate2Skipped;
       const gate2Unpatched = output.includes('[*] [Gate 2]');
 
       // Clean official unpatched: Gate 3B has not been bypassed (and Gate 2, if present, has not been bypassed)

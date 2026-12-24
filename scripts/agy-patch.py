@@ -61,6 +61,7 @@ FUNC_OFFERS = "model.SelectorModel.offersContextWindow"
 FUNC_STORE_CW = "store.(*Store).ContextWindow"
 FUNC_STORE_ACW = "store.(*Store).AutoCompactWindow"
 FUNC_STORE_CHOICE = "store.(*Store).ContextWindowChoice"
+FUNC_BACKEND_MAX_TOKEN = "backend.ContextWindow.MaxTokenLimit"
 FUNC_CHECKPOINT = "utils.GetCheckpointConfig"
 FUNC_CLAMP_CHECKPOINT = "utils.ClampCheckpointConfigForModelInfo"
 FUNC_VALIDATE_CHECKPOINT = "utils.ValidateCheckpointConfigForModelInfo"
@@ -496,10 +497,108 @@ def _try_arm64_autocompact_gate2(data, funcs, text_va, text_off):
     )
 
 
+def _try_arm64_autocompact_apikey_gate2(data, funcs, text_va, text_off):
+    """agy CLI v1.6.2+ removed Store.ContextWindowChoice entirely.
+
+    Store.AutoCompactWindow now checks store.AutoCompactOverride first, then
+    hardcodes a 512K cap for gemini_api_key auth before returning ("", "").
+    Preserve AutoCompactOverride priority and jump straight to the ("", "")
+    epilogue so the patched checkpoint config governs all auth methods.
+
+    Returns (handled: bool, changed: bool, message: str).
+    """
+    if FUNC_STORE_ACW not in funcs or FUNC_OVERRIDE not in funcs:
+        return False, False, ""
+
+    acw_entry, acw_size = funcs[FUNC_STORE_ACW]
+    ov_entry, _ = funcs[FUNC_OVERRIDE]
+    mtl_va = (
+        text_va + funcs[FUNC_BACKEND_MAX_TOKEN][0]
+        if FUNC_BACKEND_MAX_TOKEN in funcs
+        else None
+    )
+
+    fn_off = text_off + acw_entry
+    fn_va = text_va + acw_entry
+    ov_va = text_va + ov_entry
+
+    if acw_size < 0x100:
+        return False, False, ""
+
+    # 1. Locate `bl store.AutoCompactOverride` + `cbnz x1, <override_ret>`
+    bl_ov_rel = None
+    for rel in range(0, acw_size - 24, 4):
+        w = struct.unpack_from("<I", data, fn_off + rel)[0]
+        if decode_bl_target(fn_va + rel, w) == ov_va:
+            bl_ov_rel = rel
+            break
+    if bl_ov_rel is None:
+        return False, False, ""
+
+    w_cbnz = struct.unpack_from("<I", data, fn_off + bl_ov_rel + 4)[0]
+    if (w_cbnz & 0xFF00001F) != 0xB5000001:  # cbnz x1, <override_ret>
+        return False, False, ""
+    imm19 = (w_cbnz >> 5) & 0x7FFFF
+    if imm19 & 0x40000:
+        imm19 -= 0x80000
+    ov_ret_rel = bl_ov_rel + 4 + imm19 * 4
+    if not (bl_ov_rel + 32 <= ov_ret_rel < acw_size - 20):
+        return False, False, ""
+
+    # 2. Locate ("", "") epilogue between `cbnz` and `ov_ret_rel`:
+    #    mov x0, xzr ; mov x1, xzr ; mov x2, xzr ; mov x3, xzr ;
+    #    ldur x29, [sp, #-8] ; ldr x30, [sp], #N ; ret
+    site_rel = bl_ov_rel + 8
+    zero_ret_rel = None
+    for rel in range(site_rel + 4, ov_ret_rel - 24, 4):
+        w0, w1, w2, w3, w4, w5, w6 = struct.unpack_from("<IIIIIII", data, fn_off + rel)
+        if (
+            w0 == 0xAA1F03E0
+            and w1 == 0xAA1F03E1
+            and w2 == 0xAA1F03E2
+            and w3 == 0xAA1F03E3
+            and w4 == 0xF85F83FD
+            and (w5 & 0xFFE00FFF) == 0xF84007FE
+            and w6 == 0xD65F03C0
+        ):
+            zero_ret_rel = rel
+            break
+    if zero_ret_rel is None:
+        return False, False, ""
+
+    # 3. Confirm this block contains the 512K cap check (`bl MaxTokenLimit`)
+    if mtl_va is not None:
+        has_mtl = any(
+            decode_bl_target(fn_va + rel, struct.unpack_from("<I", data, fn_off + rel)[0]) == mtl_va
+            for rel in range(site_rel, zero_ret_rel, 4)
+        )
+        if not has_mtl:
+            return False, False, ""
+
+    b_zero = struct.pack("<I", encode_b(fn_va + site_rel, fn_va + zero_ret_rel))
+    site_off = fn_off + site_rel
+    if bytes(data[site_off:site_off + 4]) == b_zero:
+        return True, False, f"[Gate 2] {FUNC_STORE_ACW}: already patched"
+
+    data[site_off:site_off + 4] = b_zero
+    return True, True, (
+        f"[Gate 2] {FUNC_STORE_ACW}: bypassed gemini_api_key 512K cap "
+        f"@ {fn_va + site_rel:#x} (b -> {fn_va + zero_ret_rel:#x})"
+    )
+
+
 def patch_gate2_store(data, funcs, text_va, text_off, arch):
-    for sym in (FUNC_STORE_CW, FUNC_STORE_CHOICE):
-        if sym not in funcs:
-            raise PatchError(f"symbol not found: {sym}")
+    if FUNC_STORE_CW not in funcs:
+        raise PatchError(f"symbol not found: {FUNC_STORE_CW}")
+
+    if FUNC_STORE_CHOICE not in funcs:
+        if arch == "arm64":
+            handled, changed, msg = _try_arm64_autocompact_apikey_gate2(
+                data, funcs, text_va, text_off
+            )
+            if handled:
+                return changed, msg
+        return False, f"[Gate 2] {FUNC_STORE_CHOICE}: not present in binary (skipped)"
 
     cw_entry, _ = funcs[FUNC_STORE_CW]
     ch_entry, _ = funcs[FUNC_STORE_CHOICE]
